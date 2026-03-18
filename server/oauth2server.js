@@ -1,6 +1,7 @@
 import crypto from 'crypto'
 import { Meteor } from 'meteor/meteor'
 import { Accounts } from 'meteor/accounts-base'
+import { WebApp } from 'meteor/webapp'
 import { OAuth2Server } from 'meteor/leaonline:oauth2-server'
 
 // Prevents XSS in server-rendered HTML templates.
@@ -12,6 +13,26 @@ function escapeHtml (str) {
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#039;')
 }
+
+// --- Fix 1: expires_in ---
+// The package sends expires_in as a Date string, but OAuth2 spec requires seconds (integer).
+// Intercept the /oauth/token response BEFORE the package's handler registers, and patch res.end.
+WebApp.connectHandlers.use('/oauth/token', function (req, res, next) {
+    const originalEnd = res.end.bind(res)
+    res.end = function (body) {
+        if (body && typeof body === 'string') {
+            try {
+                const data = JSON.parse(body)
+                if (data.expires_in && typeof data.expires_in === 'string') {
+                    data.expires_in = Math.max(0, Math.floor((new Date(data.expires_in) - Date.now()) / 1000))
+                    body = JSON.stringify(data)
+                }
+            } catch (e) { /* not JSON, pass through */ }
+        }
+        return originalEnd(body)
+    }
+    next()
+})
 
 const oauth2server = new OAuth2Server({
     serverOptions: {
@@ -40,6 +61,19 @@ const oauth2server = new OAuth2Server({
     }
 })
 
+// --- Fix 2: client.id ---
+// The package's getClient returns the raw MongoDB document (clientId field),
+// but @node-oauth/oauth2-server v5 requires client.id for authorization code validation.
+// Patch the model instance after construction — no changes to the package needed.
+const _getClient = oauth2server.model.getClient.bind(oauth2server.model)
+oauth2server.model.getClient = async function (clientId, secret) {
+    const client = await _getClient(clientId, secret)
+    if (!client) return false
+    return { ...client, id: client.clientId }
+}
+// The oauth instance also holds a reference to the same model — patch it there too.
+oauth2server.oauth.options.model.getClient = oauth2server.model.getClient
+
 // Serves the login form after the package's GET /oauth/authorize validation middleware.
 // The package validates the OAuth params and calls next() — this handler runs immediately after.
 oauth2server.app.get('/oauth/authorize', function (req, res, next) {
@@ -65,6 +99,14 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
     button:disabled { background: #93c5fd; cursor: not-allowed; }
     .alert { border-radius: 6px; padding: .5rem .75rem; font-size: .875rem; margin-bottom: 1rem; }
     .alert-error { background: #fef2f2; color: #dc2626; border: 1px solid #fecaca; }
+    .dev-hint { margin-top: 1.5rem; border-top: 1px solid #e2e8f0; padding-top: 1rem; }
+    .dev-hint summary { font-size: .75rem; color: #94a3b8; cursor: pointer; user-select: none; }
+    .dev-hint summary:hover { color: #64748b; }
+    .dev-hint table { width: 100%; margin-top: .5rem; font-size: .8rem; border-collapse: collapse; }
+    .dev-hint td { padding: .2rem .4rem; color: #475569; }
+    .dev-hint td:first-child { color: #94a3b8; width: 40%; }
+    .dev-hint button.fill { width: auto; background: #f1f5f9; color: #2563eb; border: 1px solid #cbd5e1; font-size: .75rem; padding: .25rem .6rem; margin-top: .5rem; border-radius: 4px; }
+    .dev-hint button.fill:hover { background: #e2e8f0; }
   </style>
 </head>
 <body>
@@ -78,6 +120,14 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
     <input type="password" id="password" autocomplete="current-password">
     <div id="error-msg" class="alert alert-error" style="display:none"></div>
     <button id="submit-btn">Sign in &amp; Authorize</button>
+    <details class="dev-hint">
+      <summary>Test credentials (dev only)</summary>
+      <table>
+        <tr><td>Username</td><td><strong>testuser</strong></td></tr>
+        <tr><td>Password</td><td><strong>testpassword</strong></td></tr>
+      </table>
+      <button class="fill" id="fill-btn" type="button">Fill credentials</button>
+    </details>
   </div>
   <script>
     const CLIENT_ID = ${JSON.stringify(client_id || '')};
@@ -88,12 +138,59 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
 
     const btn = document.getElementById('submit-btn');
     const errorEl = document.getElementById('error-msg');
+    const card = document.querySelector('.card');
 
     function showError(msg) {
       errorEl.textContent = msg;
       errorEl.style.display = 'block';
       btn.disabled = false;
     }
+
+    function submitAuthorization(token) {
+      const form = document.createElement('form');
+      form.method = 'POST';
+      form.action = '/oauth/authorize';
+      const fields = {
+        token,
+        client_id: CLIENT_ID,
+        redirect_uri: REDIRECT_URI,
+        response_type: RESPONSE_TYPE,
+        state: STATE,
+        scope: SCOPE,
+        allowed: 'true'
+      };
+      for (const [name, value] of Object.entries(fields)) {
+        const el = document.createElement('input');
+        el.type = 'hidden';
+        el.name = name;
+        el.value = value;
+        form.appendChild(el);
+      }
+      document.body.appendChild(form);
+      form.submit();
+    }
+
+    // If the user is already logged in on this Meteor instance, reuse the session.
+    (async () => {
+      const storedToken = localStorage.getItem('Meteor.loginToken');
+      if (storedToken) {
+        card.style.opacity = '0.5';
+        try {
+          const res = await fetch('/meteor-check-token?token=' + encodeURIComponent(storedToken));
+          const data = await res.json();
+          if (data.valid) {
+            submitAuthorization(storedToken);
+            return;
+          }
+        } catch (e) { /* network error — fall through to login form */ }
+        card.style.opacity = '1';
+      }
+    })();
+
+    document.getElementById('fill-btn').addEventListener('click', () => {
+      document.getElementById('username').value = 'testuser';
+      document.getElementById('password').value = 'testpassword';
+    });
 
     btn.addEventListener('click', async () => {
       const username = document.getElementById('username').value.trim();
@@ -122,27 +219,7 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
         }
 
         // Step 2: submit the authorization form with the login token
-        const form = document.createElement('form');
-        form.method = 'POST';
-        form.action = '/oauth/authorize';
-        const fields = {
-          token: data.token,
-          client_id: CLIENT_ID,
-          redirect_uri: REDIRECT_URI,
-          response_type: RESPONSE_TYPE,
-          state: STATE,
-          scope: SCOPE,
-          allowed: 'true'
-        };
-        for (const [name, value] of Object.entries(fields)) {
-          const el = document.createElement('input');
-          el.type = 'hidden';
-          el.name = name;
-          el.value = value;
-          form.appendChild(el);
-        }
-        document.body.appendChild(form);
-        form.submit();
+        submitAuthorization(data.token);
       } catch (err) {
         showError('Network error. Please try again.');
       }
@@ -153,6 +230,17 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
 
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
     res.end(html)
+})
+
+// Checks whether a stored Meteor login token is still valid.
+// Used by the authorization page to auto-authorize already-logged-in users.
+oauth2server.app.get('/meteor-check-token', function (req, res, next) {
+    const { token } = req.query
+    const valid = !!(token && Meteor.users.findOne({
+        'services.resume.loginTokens.hashedToken': Accounts._hashLoginToken(token)
+    }))
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ valid }))
 })
 
 // Validates credentials and returns a short-lived Meteor login token.
@@ -200,6 +288,7 @@ oauth2server.authenticatedRoute().get('/oauth/ident', function (req, res, next) 
 
     res.writeHead(200, { 'Content-Type': 'application/json' })
     const body = JSON.stringify({
+        sub: user._id,       // required by Grafana to uniquely identify the user
         id: user._id,
         login: user.username,
         email: user.emails && user.emails[0] ? user.emails[0].address : '',
@@ -228,7 +317,7 @@ Meteor.startup(async () => {
         description: 'Grafana OAuth2 client',
         privacyLink: 'http://grafana.localhost:8080',
         redirectUris: 'http://grafana.localhost:8080/login/generic_oauth',
-        grants: 'authorization_code,refresh_token',
+        grants: ['authorization_code', 'refresh_token'],
         clientId: 'cli_id',
         secret: 'sec1'
     })

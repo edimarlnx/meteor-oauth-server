@@ -15,7 +15,7 @@ services:
     volumes:
       - ./grafana/grafana.ini:/etc/grafana/grafana.ini
       - ./grafana/provisioning:/etc/grafana/provisioning
-      - grafana-data:/var/lib/grafana
+      #- grafana-data:/var/lib/grafana
 
 volumes:
   grafana-data:
