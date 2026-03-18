@@ -1,0 +1,15 @@
+# Dashboard provisioning configuration
+# Documentation: https://grafana.com/docs/grafana/latest/administration/provisioning/#dashboards
+
+apiVersion: 1
+
+providers: []
+  # Example dashboard provider:
+  # - name: 'default'
+  #   orgId: 1
+  #   folder: ''
+  #   type: file
+  #   disableDeletion: false
+  #   editable: true
+  #   options:
+  #     path: /etc/grafana/provisioning/dashboards
