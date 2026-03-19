@@ -35,6 +35,7 @@ WebApp.connectHandlers.use('/oauth/token', function (req, res, next) {
 })
 
 const oauth2server = new OAuth2Server({
+    debug: true,
     serverOptions: {
         addAcceptedScopesHeader: true,
         addAuthorizedScopesHeader: true,
