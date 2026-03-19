@@ -139,10 +139,21 @@ function UserProfile({ user }) {
           <span style={styles.rowLabel}>Last name</span>
           <span style={styles.rowValue}>{user.profile?.lastName || '—'}</span>
         </div>
-        <div style={{ ...styles.row, borderBottom: 'none' }}>
+        <div style={styles.row}>
           <span style={styles.rowLabel}>Status</span>
           <span style={styles.badge}>active</span>
         </div>
+        {(user.profile?.grafanaOrgs || []).length > 0 && (
+          <div style={{ ...styles.row, flexDirection: 'column', gap: '.25rem', borderBottom: 'none' }}>
+            <span style={styles.rowLabel}>Grafana orgs</span>
+            {user.profile.grafanaOrgs.map((o, i) => (
+              <span key={i} style={{ display: 'flex', justifyContent: 'space-between' }}>
+                <span style={styles.rowValue}>{o.org}</span>
+                <span style={{ ...styles.badge, background: o.role === 'Admin' ? '#dbeafe' : '#f1f5f9', color: o.role === 'Admin' ? '#1d4ed8' : '#475569' }}>{o.role}</span>
+              </span>
+            ))}
+          </div>
+        )}
       </div>
       <button style={styles.btnDanger} onClick={handleLogout}>Sign out</button>
     </div>

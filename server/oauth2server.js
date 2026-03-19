@@ -286,6 +286,9 @@ oauth2server.app.post('/meteor-login', function (req, res, next) {
 oauth2server.authenticatedRoute().get('/oauth/ident', function (req, res, next) {
     const user = Meteor.users.findOne(req.data.user.id)
 
+    const grafanaOrgs = (user.profile && user.profile.grafanaOrgs) || []
+    const groups = grafanaOrgs.map(o => `${o.org}_${o.role}`)
+
     res.writeHead(200, { 'Content-Type': 'application/json' })
     const body = JSON.stringify({
         sub: user._id,       // required by Grafana to uniquely identify the user
@@ -296,9 +299,35 @@ oauth2server.authenticatedRoute().get('/oauth/ident', function (req, res, next) 
             ? (`${user.profile.firstName || ''} ${user.profile.lastName || ''}`).trim() || user.username
             : user.username,
         firstName: (user.profile && user.profile.firstName) || '',
-        lastName: (user.profile && user.profile.lastName) || ''
+        lastName: (user.profile && user.profile.lastName) || '',
+        groups                // e.g. ["org1_Admin", "org2_Viewer"]
     })
     res.end(body)
+})
+
+// Returns all unique org+role combinations from all Meteor users.
+// Called by the grafana-init service at startup to dynamically build
+// org_mapping and ensure the required Grafana organizations exist.
+oauth2server.app.get('/oauth/grafana-orgs', function (req, res) {
+    const orgsSet = new Set()
+    const entries = new Map() // "org_role" -> { org, role }
+
+    Meteor.users.find({}, { fields: { 'profile.grafanaOrgs': 1 } }).forEach(user => {
+        const grafanaOrgs = (user.profile && user.profile.grafanaOrgs) || []
+        grafanaOrgs.forEach(({ org, role }) => {
+            orgsSet.add(org)
+            entries.set(`${org}_${role}`, { org, role })
+        })
+    })
+
+    const orgMapping = Array.from(entries.entries())
+        .map(([group, { org, role }]) => `${group}:${org}:${role}`)
+        .join(' ')
+
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    // orgs      — unique org names (for creating Grafana organizations)
+    // orgMapping — ready-to-use org_mapping string for grafana.ini / SSO API
+    res.end(JSON.stringify({ orgs: Array.from(orgsSet), orgMapping }))
 })
 
 // Allow all authenticated users to access any registered client.

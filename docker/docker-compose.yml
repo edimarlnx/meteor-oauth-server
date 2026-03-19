@@ -15,7 +15,55 @@ services:
     volumes:
       - ./grafana/grafana.ini:/etc/grafana/grafana.ini
       - ./grafana/provisioning:/etc/grafana/provisioning
-      #- grafana-data:/var/lib/grafana
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Runs once after Grafana is healthy:
+  # 1. Clears any SSO settings saved via the Grafana UI (database settings override
+  #    grafana.ini, so stale UI config would silently break the OAuth flow).
+  # 2. Fetches all org names from Meteor and creates the corresponding Grafana
+  #    organizations. org_mapping in grafana.ini requires the orgs to exist;
+  #    Grafana does not auto-create them.
+  grafana-init:
+    image: curlimages/curl:latest
+    container_name: grafana-init
+    restart: "no"
+    depends_on:
+      grafana:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    entrypoint:
+      - sh
+      - -c
+      - |
+        BASE="http://admin:admin@grafana:3000"
+        METEOR="http://host.docker.internal:3000"
+
+        # Clear SSO settings saved via the Grafana UI.
+        # Database settings take precedence over grafana.ini and would break the config.
+        curl -s -X DELETE "$$BASE/api/v1/sso-settings/generic_oauth"
+        echo "SSO database settings cleared (grafana.ini is now authoritative)"
+
+        # Fetch org names from Meteor and create them in Grafana if they don't exist.
+        # org_mapping in grafana.ini assigns roles, but the orgs must exist first.
+        ORGS=$$(curl -sf "$$METEOR/oauth/grafana-orgs" | \
+          sed 's/.*"orgs":\[//' | sed 's/\].*//' | tr -d '"' | tr ',' ' ')
+
+        for ORG in $$ORGS; do
+          STATUS=$$(curl -s -o /dev/null -w "%{http_code}" \
+            "$$BASE/api/orgs/name/$$ORG")
+          if [ "$$STATUS" = "200" ]; then
+            echo "org '$$ORG' already exists, skipping"
+          else
+            curl -sf -X POST "$$BASE/api/orgs" \
+              -H 'Content-Type: application/json' \
+              -d "{\"name\":\"$$ORG\"}" && echo "org '$$ORG' created"
+          fi
+        done
 
 volumes:
   grafana-data:
