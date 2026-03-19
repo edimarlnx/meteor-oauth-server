@@ -1,5 +1,7 @@
 # meteor-oauth-server
 
+> **For testing purposes only.** This project is intended as a local development and learning environment. Do not use it in production.
+
 A [Meteor](https://meteor.com) application configured as an **OAuth 2.0 Authorization Server**, with [Grafana](https://grafana.com) authenticating through it using the **Authorization Code flow**.
 
 ## Prerequisites
@@ -26,7 +28,7 @@ Meteor starts on **http://localhost:3000**. On the first run it will:
 
 - Install npm dependencies automatically
 - Create MongoDB collections for OAuth tokens, clients, and auth codes
-- Seed a test user (see [Test credentials](#test-credentials))
+- Seed two test users in MongoDB (see [Test credentials](#test-credentials))
 - Register the Grafana OAuth client
 
 ### 2. Start Grafana
@@ -43,7 +45,7 @@ This starts two services:
 | Service | Description |
 |---|---|
 | `grafana` | Grafana OSS on **http://grafana.localhost:8080** |
-| `grafana-init` | One-shot container that runs after Grafana is healthy: creates the `org1` and `org2` organizations and ensures `grafana.ini` is the authoritative OAuth config source |
+| `grafana-init` | One-shot container that runs after Grafana is healthy: clears any SSO settings saved via the UI, creates orgs, creates test users, and assigns org roles via the Grafana API |
 
 To follow Grafana logs in real time:
 
@@ -60,29 +62,28 @@ docker compose down
 
 ## Test credentials
 
-A test user is seeded automatically on the first Meteor startup:
+Two test users are seeded automatically on the first Meteor startup. Their Grafana org memberships are created by the `grafana-init` service and are not stored in Meteor — OAuth is used for authentication only.
 
-| Field     | Value                   |
-|-----------|-------------------------|
-| Username  | `testuser`              |
-| Password  | `testpassword`          |
-| Email     | `testuser@example.com`  |
+| Username    | Password       | Email                    |
+|-------------|----------------|--------------------------|
+| `testuser`  | `testpassword` | `testuser@example.com`   |
+| `testuser2` | `testpassword2`| `testuser2@example.com`  |
 
-The test user is pre-configured with the following Grafana org memberships:
+Grafana org memberships (managed by `grafana-init`, not by OAuth):
 
-| Org    | Role    |
-|--------|---------|
-| `org1` | Admin   |
-| `org2` | Viewer  |
+| User        | org1    | org2    |
+|-------------|---------|---------|
+| `testuser`  | Admin   | Viewer  |
+| `testuser2` | Viewer  | Admin   |
 
 ## Testing the OAuth flow
 
 1. Open **http://grafana.localhost:8080**
 2. Click **Sign in with Meteor**
 3. You are redirected to the Meteor login page at `http://localhost:3000/oauth/authorize`
-4. Enter `testuser` / `testpassword` (or click **Fill credentials** in the dev hint)
+4. Enter credentials for either test user (or click **Fill credentials** in the dev hint for `testuser`)
 5. Grafana exchanges the authorization code for an access token and fetches user info
-6. You are logged into Grafana as `testuser`, assigned to `org1` (Admin) and `org2` (Viewer)
+6. You are logged in with the org memberships pre-assigned in Grafana
 
 > **Session reuse:** if you are already logged into the Meteor home page (`http://localhost:3000`), the OAuth authorize page will detect the active session and skip the login form automatically.
 
@@ -91,7 +92,7 @@ The test user is pre-configured with the following Grafana org memberships:
 Visiting **http://localhost:3000** shows a login/profile page:
 
 - **Not logged in** — displays a login form with a "Fill test credentials" shortcut
-- **Logged in** — displays user data (ID, username, email, name, Grafana orgs/roles) and a Sign out button
+- **Logged in** — displays user data (ID, username, email, name) and a Sign out button
 
 ## OAuth endpoints
 
@@ -126,24 +127,81 @@ Grafana  → user logged in ✓
 
 The `docker-compose.yml` adds `extra_hosts: host.docker.internal:host-gateway` for Linux Docker support.
 
-## Grafana organizations and role mapping
+## Authorization model: OAuth only handles authentication
 
-Users are assigned to Grafana organizations based on the `profile.grafanaOrgs` field stored in Meteor:
+This project uses a **split responsibility** model:
 
-```js
-profile: {
-  grafanaOrgs: [
-    { org: 'org1', role: 'Admin' },
-    { org: 'org2', role: 'Viewer' }
-  ]
-}
+| Responsibility | Handled by |
+|---|---|
+| **Authentication** (who is the user) | Meteor OAuth server |
+| **Authorization** (what the user can access) | Grafana, managed via API |
+
+Grafana is configured with `skip_org_role_sync = true`, which means it **never** reads org memberships or roles from the OAuth response. Once a user is logged in, Grafana uses whatever org/role data is stored in its own database — OAuth cannot change it.
+
+### What this means in practice
+
+Orgs, users, and role assignments **must be managed directly via the Grafana HTTP API** (or through `grafana-init` at startup). The OAuth server has no influence over what a user can see or do inside Grafana after authentication.
+
+This is intentional: it gives full control over access management to the application layer, independently of the identity provider.
+
+### Grafana API — key endpoints
+
+All calls below use HTTP Basic Auth with the admin credentials (`admin:admin`).
+
+**Organizations:**
+
+```bash
+# List all orgs
+GET /api/orgs
+
+# Create an org
+POST /api/orgs
+{ "name": "my-org" }
+
+# Get org by name (to fetch its numeric ID)
+GET /api/orgs/name/my-org
 ```
 
-The `/oauth/ident` endpoint converts this to a `groups` array (e.g. `["org1_Admin", "org2_Viewer"]`), which Grafana maps to orgs and roles via `org_mapping` in `grafana.ini`. Roles are re-synced on every login (`skip_org_role_sync = false`).
+**Users:**
+
+```bash
+# Create a user (login must match the email returned by /oauth/ident)
+POST /api/admin/users
+{ "name": "...", "email": "user@example.com", "login": "user@example.com", "password": "..." }
+
+# Look up a user by email
+GET /api/users/lookup?loginOrEmail=user@example.com
+```
+
+**Org membership and roles:**
+
+```bash
+# Add user to an org (roles: Admin, Editor, Viewer)
+POST /api/orgs/{orgId}/users
+{ "loginOrEmail": "user@example.com", "role": "Admin" }
+
+# Update a user's role in an org
+PATCH /api/orgs/{orgId}/users/{userId}
+{ "role": "Viewer" }
+
+# Remove a user from an org
+DELETE /api/orgs/{orgId}/users/{userId}
+```
+
+> **Important:** the `login` field when creating a Grafana user must match exactly what the OAuth server returns in the `login` field of `/oauth/ident`. In this project, both are set to the user's email address.
+
+### How `grafana-init` works
+
+On every `docker compose up`, `grafana-init` provisions the test environment via the Grafana API:
+
+1. Creates `org1` and `org2` if they do not exist
+2. Creates `testuser@example.com` and `testuser2@example.com` if they do not exist
+3. Assigns roles in each org (idempotent: updates if already a member)
+4. Removes both users from Main Org so their only memberships are `org1` and `org2`
+
+To add users or orgs in your own project, extend the `grafana-init` script in `docker-compose.yml` or call the Grafana API directly.
 
 Valid roles: `Admin`, `Editor`, `Viewer`.
-
-> **Note:** Grafana does not auto-create organizations. The `grafana-init` service handles this automatically on every `docker compose up`.
 
 ## Registered OAuth client
 

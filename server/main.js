@@ -37,26 +37,28 @@ Meteor.startup(async () => {
     return LinksCollection.find();
   });
 
-  // Seed a test user for the OAuth login flow.
-  const testUserProfile = {
-    firstName: 'Test',
-    lastName: 'User',
-    grafanaOrgs: [
-      { org: 'org1', role: 'Admin' },
-      { org: 'org2', role: 'Viewer' }
-    ]
-  };
-
-  const existingTestUser = Accounts.findUserByUsername('testuser');
-  if (!existingTestUser) {
-    Accounts.createUser({
+  // Seed test users for the OAuth login flow.
+  // Org memberships are managed in Grafana directly via the grafana-init service;
+  // no org data is stored in Meteor.
+  const testUsers = [
+    {
       username: 'testuser',
       email: 'testuser@example.com',
       password: 'testpassword',
-      profile: testUserProfile
-    });
-  } else {
-    // Ensure the profile is up to date (e.g. grafanaOrgs added after initial seed).
-    Meteor.users.update(existingTestUser._id, { $set: { profile: testUserProfile } });
+      profile: { firstName: 'Test', lastName: 'User' }
+    },
+    {
+      username: 'testuser2',
+      email: 'testuser2@example.com',
+      password: 'testpassword2',
+      profile: { firstName: 'Test', lastName: 'User 2' }
+    }
+  ];
+
+  for (const u of testUsers) {
+    const existing = Accounts.findUserByUsername(u.username);
+    if (!existing) {
+      Accounts.createUser(u);
+    }
   }
 });

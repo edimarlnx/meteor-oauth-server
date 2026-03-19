@@ -105,8 +105,9 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
     .dev-hint table { width: 100%; margin-top: .5rem; font-size: .8rem; border-collapse: collapse; }
     .dev-hint td { padding: .2rem .4rem; color: #475569; }
     .dev-hint td:first-child { color: #94a3b8; width: 40%; }
-    .dev-hint button.fill { width: auto; background: #f1f5f9; color: #2563eb; border: 1px solid #cbd5e1; font-size: .75rem; padding: .25rem .6rem; margin-top: .5rem; border-radius: 4px; }
+    .dev-hint button.fill { width: auto; background: #f1f5f9; color: #2563eb; border: 1px solid #cbd5e1; font-size: .75rem; padding: .25rem .6rem; margin-top: .5rem; border-radius: 4px; margin-right: .25rem; }
     .dev-hint button.fill:hover { background: #e2e8f0; }
+    .dev-hint .orgs { font-size: .75rem; color: #94a3b8; margin-top: .15rem; }
   </style>
 </head>
 <body>
@@ -123,10 +124,13 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
     <details class="dev-hint">
       <summary>Test credentials (dev only)</summary>
       <table>
-        <tr><td>Username</td><td><strong>testuser</strong></td></tr>
-        <tr><td>Password</td><td><strong>testpassword</strong></td></tr>
+        <tr><td>Username</td><td><strong>testuser</strong></td><td><strong>testuser2</strong></td></tr>
+        <tr><td>Password</td><td><strong>testpassword</strong></td><td><strong>testpassword2</strong></td></tr>
+        <tr><td>org1</td><td>Admin</td><td>Viewer</td></tr>
+        <tr><td>org2</td><td>Viewer</td><td>Admin</td></tr>
       </table>
-      <button class="fill" id="fill-btn" type="button">Fill credentials</button>
+      <button class="fill" type="button" data-user="testuser" data-pass="testpassword">Fill testuser</button>
+      <button class="fill" type="button" data-user="testuser2" data-pass="testpassword2">Fill testuser2</button>
     </details>
   </div>
   <script>
@@ -187,9 +191,11 @@ oauth2server.app.get('/oauth/authorize', function (req, res, next) {
       }
     })();
 
-    document.getElementById('fill-btn').addEventListener('click', () => {
-      document.getElementById('username').value = 'testuser';
-      document.getElementById('password').value = 'testpassword';
+    document.querySelectorAll('.fill[data-user]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.getElementById('username').value = btn.dataset.user;
+        document.getElementById('password').value = btn.dataset.pass;
+      });
     });
 
     btn.addEventListener('click', async () => {
@@ -283,51 +289,25 @@ oauth2server.app.post('/meteor-login', function (req, res, next) {
 
 // Returns the authenticated user's profile data.
 // Grafana calls this endpoint with a Bearer token to retrieve user info after login.
+// Org memberships are managed directly in Grafana via the grafana-init service;
+// this endpoint is used only for identity (authentication), not authorization.
 oauth2server.authenticatedRoute().get('/oauth/ident', function (req, res, next) {
     const user = Meteor.users.findOne(req.data.user.id)
-
-    const grafanaOrgs = (user.profile && user.profile.grafanaOrgs) || []
-    const groups = grafanaOrgs.map(o => `${o.org}_${o.role}`)
+    const email = user.emails && user.emails[0] ? user.emails[0].address : ''
 
     res.writeHead(200, { 'Content-Type': 'application/json' })
-    const body = JSON.stringify({
-        sub: user._id,       // required by Grafana to uniquely identify the user
+    res.end(JSON.stringify({
+        sub: user._id,          // uniquely identifies the user across logins
         id: user._id,
-        login: user.username,
-        email: user.emails && user.emails[0] ? user.emails[0].address : '',
+        login: email,           // email is the matching key between OAuth and Grafana
+        email,
+        email_verified: true,   // required by Grafana 10.2.3+ (CVE-2023-3128) to allow email-based user lookup
         name: user.profile
             ? (`${user.profile.firstName || ''} ${user.profile.lastName || ''}`).trim() || user.username
             : user.username,
         firstName: (user.profile && user.profile.firstName) || '',
-        lastName: (user.profile && user.profile.lastName) || '',
-        groups                // e.g. ["org1_Admin", "org2_Viewer"]
-    })
-    res.end(body)
-})
-
-// Returns all unique org+role combinations from all Meteor users.
-// Called by the grafana-init service at startup to dynamically build
-// org_mapping and ensure the required Grafana organizations exist.
-oauth2server.app.get('/oauth/grafana-orgs', function (req, res) {
-    const orgsSet = new Set()
-    const entries = new Map() // "org_role" -> { org, role }
-
-    Meteor.users.find({}, { fields: { 'profile.grafanaOrgs': 1 } }).forEach(user => {
-        const grafanaOrgs = (user.profile && user.profile.grafanaOrgs) || []
-        grafanaOrgs.forEach(({ org, role }) => {
-            orgsSet.add(org)
-            entries.set(`${org}_${role}`, { org, role })
-        })
-    })
-
-    const orgMapping = Array.from(entries.entries())
-        .map(([group, { org, role }]) => `${group}:${org}:${role}`)
-        .join(' ')
-
-    res.writeHead(200, { 'Content-Type': 'application/json' })
-    // orgs      — unique org names (for creating Grafana organizations)
-    // orgMapping — ready-to-use org_mapping string for grafana.ini / SSO API
-    res.end(JSON.stringify({ orgs: Array.from(orgsSet), orgMapping }))
+        lastName: (user.profile && user.profile.lastName) || ''
+    }))
 })
 
 // Allow all authenticated users to access any registered client.

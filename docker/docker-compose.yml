@@ -22,11 +22,14 @@ services:
       retries: 10
 
   # Runs once after Grafana is healthy:
-  # 1. Clears any SSO settings saved via the Grafana UI (database settings override
-  #    grafana.ini, so stale UI config would silently break the OAuth flow).
-  # 2. Fetches all org names from Meteor and creates the corresponding Grafana
-  #    organizations. org_mapping in grafana.ini requires the orgs to exist;
-  #    Grafana does not auto-create them.
+  # 1. Clears SSO settings saved via the Grafana UI (they override grafana.ini).
+  # 2. Creates org1 and org2 if they do not exist.
+  # 3. Creates two test users (matched by email from OAuth) if they do not exist.
+  # 4. Assigns each user to both orgs with the correct role.
+  # 5. Removes both users from Main Org so org1/org2 are their only memberships.
+  #
+  # Org assignment is idempotent: POST adds the user; if already a member (409),
+  # PATCH updates the role to ensure it is always correct.
   grafana-init:
     image: curlimages/curl:latest
     container_name: grafana-init
@@ -34,28 +37,20 @@ services:
     depends_on:
       grafana:
         condition: service_healthy
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
     entrypoint:
       - sh
       - -c
       - |
         BASE="http://admin:admin@grafana:3000"
-        METEOR="http://host.docker.internal:3000"
 
         # Clear SSO settings saved via the Grafana UI.
-        # Database settings take precedence over grafana.ini and would break the config.
+        # Database settings take precedence over grafana.ini and would break the OAuth flow.
         curl -s -X DELETE "$$BASE/api/v1/sso-settings/generic_oauth"
         echo "SSO database settings cleared (grafana.ini is now authoritative)"
 
-        # Fetch org names from Meteor and create them in Grafana if they don't exist.
-        # org_mapping in grafana.ini assigns roles, but the orgs must exist first.
-        ORGS=$$(curl -sf "$$METEOR/oauth/grafana-orgs" | \
-          sed 's/.*"orgs":\[//' | sed 's/\].*//' | tr -d '"' | tr ',' ' ')
-
-        for ORG in $$ORGS; do
-          STATUS=$$(curl -s -o /dev/null -w "%{http_code}" \
-            "$$BASE/api/orgs/name/$$ORG")
+        # Create org1 and org2 if they do not exist.
+        for ORG in org1 org2; do
+          STATUS=$$(curl -s -o /dev/null -w "%{http_code}" "$$BASE/api/orgs/name/$$ORG")
           if [ "$$STATUS" = "200" ]; then
             echo "org '$$ORG' already exists, skipping"
           else
@@ -65,5 +60,68 @@ services:
           fi
         done
 
-volumes:
-  grafana-data:
+        # Fetch org IDs for assignment calls below.
+        ORG1_ID=$$(curl -sf "$$BASE/api/orgs/name/org1" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        ORG2_ID=$$(curl -sf "$$BASE/api/orgs/name/org2" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        echo "org IDs — org1: $$ORG1_ID  org2: $$ORG2_ID"
+
+        # Create test users if they do not exist.
+        # login = email so Grafana matches the OAuth identity by email.
+        for EMAIL in testuser@example.com testuser2@example.com; do
+          STATUS=$$(curl -s -o /dev/null -w "%{http_code}" "$$BASE/api/users/lookup?loginOrEmail=$$EMAIL")
+          if [ "$$STATUS" = "200" ]; then
+            echo "user '$$EMAIL' already exists, skipping"
+          else
+            curl -sf -X POST "$$BASE/api/admin/users" \
+              -H 'Content-Type: application/json' \
+              -d "{\"name\":\"$$EMAIL\",\"email\":\"$$EMAIL\",\"login\":\"$$EMAIL\",\"password\":\"grafana_unused\"}" \
+              && echo "user '$$EMAIL' created"
+          fi
+        done
+
+        # Fetch user IDs for role assignment and Main Org removal.
+        USER1_ID=$$(curl -sf "$$BASE/api/users/lookup?loginOrEmail=testuser@example.com" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        USER2_ID=$$(curl -sf "$$BASE/api/users/lookup?loginOrEmail=testuser2@example.com" | sed 's/.*"id":\([0-9]*\).*/\1/')
+        echo "user IDs — testuser: $$USER1_ID  testuser2: $$USER2_ID"
+
+        # Assign testuser@example.com: org1=Admin, org2=Viewer
+        S=$$(curl -s -o /dev/null -w "%{http_code}" -X POST "$$BASE/api/orgs/$$ORG1_ID/users" \
+          -H 'Content-Type: application/json' -d '{"loginOrEmail":"testuser@example.com","role":"Admin"}')
+        if [ "$$S" = "409" ]; then
+          curl -sf -X PATCH "$$BASE/api/orgs/$$ORG1_ID/users/$$USER1_ID" \
+            -H 'Content-Type: application/json' -d '{"role":"Admin"}'
+        fi
+        echo "testuser -> org1: Admin"
+
+        S=$$(curl -s -o /dev/null -w "%{http_code}" -X POST "$$BASE/api/orgs/$$ORG2_ID/users" \
+          -H 'Content-Type: application/json' -d '{"loginOrEmail":"testuser@example.com","role":"Viewer"}')
+        if [ "$$S" = "409" ]; then
+          curl -sf -X PATCH "$$BASE/api/orgs/$$ORG2_ID/users/$$USER1_ID" \
+            -H 'Content-Type: application/json' -d '{"role":"Viewer"}'
+        fi
+        echo "testuser -> org2: Viewer"
+
+        # Assign testuser2@example.com: org1=Viewer, org2=Admin
+        S=$$(curl -s -o /dev/null -w "%{http_code}" -X POST "$$BASE/api/orgs/$$ORG1_ID/users" \
+          -H 'Content-Type: application/json' -d '{"loginOrEmail":"testuser2@example.com","role":"Viewer"}')
+        if [ "$$S" = "409" ]; then
+          curl -sf -X PATCH "$$BASE/api/orgs/$$ORG1_ID/users/$$USER2_ID" \
+            -H 'Content-Type: application/json' -d '{"role":"Viewer"}'
+        fi
+        echo "testuser2 -> org1: Viewer"
+
+        S=$$(curl -s -o /dev/null -w "%{http_code}" -X POST "$$BASE/api/orgs/$$ORG2_ID/users" \
+          -H 'Content-Type: application/json' -d '{"loginOrEmail":"testuser2@example.com","role":"Admin"}')
+        if [ "$$S" = "409" ]; then
+          curl -sf -X PATCH "$$BASE/api/orgs/$$ORG2_ID/users/$$USER2_ID" \
+            -H 'Content-Type: application/json' -d '{"role":"Admin"}'
+        fi
+        echo "testuser2 -> org2: Admin"
+
+        # Remove both users from Main Org (id=1); org1 and org2 are their only memberships.
+        # Uses plain curl (no -f) so a 404 (not a member) does not abort the script.
+        curl -s -X DELETE "$$BASE/api/orgs/1/users/$$USER1_ID"
+        echo "testuser removed from Main Org (if present)"
+        curl -s -X DELETE "$$BASE/api/orgs/1/users/$$USER2_ID"
+        echo "testuser2 removed from Main Org (if present)"
+
